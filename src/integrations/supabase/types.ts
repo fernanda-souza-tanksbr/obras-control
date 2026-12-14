@@ -929,6 +929,10 @@ export type Database = {
           funcionario_id: string;
         }[];
       };
+      restaurar_funcionario_excluido: {
+        Args: { p_funcionario_id: string; p_motivo: string };
+        Returns: undefined;
+      };
       obras_control_responsaveis_lista: {
         Args: Record<PropertyKey, never>;
         Returns: {
