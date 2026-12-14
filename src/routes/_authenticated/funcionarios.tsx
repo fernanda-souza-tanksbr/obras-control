@@ -101,6 +101,7 @@ export const Route = createFileRoute("/_authenticated/funcionarios")({
 });
 
 const PAGE_SIZE = 10;
+type StatusFilter = "all" | "ativo" | "inativo" | "excluido";
 
 const funcSchema = z.object({
   nome: z.string().trim().min(3, "Mínimo 3 caracteres").max(120),
@@ -163,7 +164,7 @@ function FuncionariosPage() {
   const canSeeSalario = isManagerOrAbove;
   const [search, setSearch] = useState("");
   const [tipoFilter, setTipoFilter] = useState<"all" | "MOI" | "MOD">("all");
-  const [statusFilter, setStatusFilter] = useState<"all" | "ativo" | "inativo">("ativo");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ativo");
   const [obraFilter, setObraFilter] = useState<string>("all");
   const [page, setPage] = useState(0);
   const [open, setOpen] = useState(false);
@@ -172,6 +173,7 @@ function FuncionariosPage() {
   const [deactivating, setDeactivating] = useState<Funcionario | null>(null);
   const [terminationDate, setTerminationDate] = useState("");
   const [reactivating, setReactivating] = useState<Funcionario | null>(null);
+  const restoring = Boolean(reactivating?.deleted_at);
   const [reactivationReason, setReactivationReason] = useState("");
   const [salarioDirty, setSalarioDirty] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -220,15 +222,25 @@ function FuncionariosPage() {
     [funcionariosElegiveisAlocacao],
   );
 
-  const funcionariosCandidatos = useMemo(
-    () =>
-      filtrarFuncionariosCandidatosAlocacao(
+  const funcionariosCandidatos = useMemo(() => {
+    if (statusFilter !== "excluido") {
+      return filtrarFuncionariosCandidatosAlocacao(
         funcionarios ?? [],
         { status: statusFilter, tipo: tipoFilter, busca: search },
         (categoria) => tipoCategoria(categoria, categorias),
-      ),
-    [funcionarios, statusFilter, tipoFilter, search, categorias],
-  );
+      );
+    }
+
+    if (!isManagerOrAbove) return [];
+    const termo = search.trim().toLocaleLowerCase("pt-BR");
+    return (funcionarios ?? []).filter(
+      (f) =>
+        f.deleted_at !== null &&
+        f.visivel_obras_control === true &&
+        (tipoFilter === "all" || tipoCategoria(f.categoria_mo, categorias) === tipoFilter) &&
+        f.nome.toLocaleLowerCase("pt-BR").includes(termo),
+    );
+  }, [funcionarios, statusFilter, tipoFilter, search, categorias, isManagerOrAbove]);
 
   const { data: currentAlocs } = useQuery({
     queryKey: alocacoesCurrentKey(user?.id ?? "sem-usuario", funcionariosCandidatosIds),
@@ -341,7 +353,7 @@ function FuncionariosPage() {
       let funcionarioId = editing?.id;
       if (editing) {
         const patch: FuncionarioUpdate = {
-          nome: values.nome,
+          ...(values.nome !== editing.nome ? { nome: values.nome } : {}),
           categoria_mo: values.categoria_mo,
           data_admissao: values.data_admissao || null,
         };
@@ -400,7 +412,9 @@ function FuncionariosPage() {
       const { message, code } = databaseError(error);
       if (message.includes("FUNCIONARIO_DUPLICADO_EXCLUIDO")) {
         toast.error(
-          "Existe um funcionário excluído com este nome. Verifique se o cadastro anterior foi excluído por erro antes de criar um novo.",
+          isManagerOrAbove
+            ? "Existe um cadastro excluído com este nome. Consulte o filtro Excluídos para revisar a restauração."
+            : "Existe um cadastro excluído com este nome. Peça a um gerente ou diretor para revisar o cadastro.",
         );
       } else if (message.includes("FUNCIONARIO_DUPLICADO_CADASTRADO") || code === "23505") {
         toast.error(
@@ -543,14 +557,18 @@ function FuncionariosPage() {
       if (motivoNormalizado.length < 10) {
         throw new Error("Informe um motivo com pelo menos 10 caracteres.");
       }
-      const { error } = await supabase.rpc("reativar_funcionario", {
-        p_funcionario_id: funcionario.id,
-        p_motivo: motivoNormalizado,
-      });
+      const args = { p_funcionario_id: funcionario.id, p_motivo: motivoNormalizado };
+      const { error } = funcionario.deleted_at
+        ? await supabase.rpc("restaurar_funcionario_excluido", args)
+        : await supabase.rpc("reativar_funcionario", args);
       if (error) throw error;
     },
-    onSuccess: () => {
-      toast.success("Funcionário reativado. O histórico anterior foi preservado.");
+    onSuccess: (_, { funcionario }) => {
+      toast.success(
+        funcionario.deleted_at
+          ? "Cadastro restaurado. O histórico foi preservado."
+          : "Funcionário reativado. O histórico anterior foi preservado.",
+      );
       setReactivating(null);
       setReactivationReason("");
       qc.invalidateQueries({ queryKey: ["funcionarios-cadastro"] });
@@ -564,13 +582,22 @@ function FuncionariosPage() {
       qc.invalidateQueries({ queryKey: ["relatorio-centros-custo"] });
     },
     onError: (error: unknown) => {
-      const message = databaseError(error).message;
+      const { message, code } = databaseError(error);
       if (message.includes("FUNCIONARIO_JA_ATIVO")) {
         toast.error("Este funcionário já está ativo.");
-      } else if (message.includes("MOTIVO_REATIVACAO")) {
+      } else if (message.includes("FUNCIONARIO_DUPLICADO_CADASTRADO") || code === "23505") {
+        toast.error(
+          "Já existe um cadastro vigente com este nome. Revise os cadastros antes de restaurar.",
+        );
+      } else if (message.includes("FUNCIONARIO_EXCLUIDO_NAO_ENCONTRADO")) {
+        toast.error("O cadastro já foi restaurado ou está indisponível. Atualize a lista.");
+        invalidateFuncionarios(qc);
+      } else if (message.includes("MOTIVO_RESTAURACAO") || message.includes("MOTIVO_REATIVACAO")) {
         toast.error("Informe um motivo entre 10 e 1000 caracteres.");
       } else if (message.includes("REATIVACAO_RESTRITA")) {
         toast.error("Somente gerentes e diretores podem reativar funcionários.");
+      } else if (message.includes("RESTAURACAO_RESTRITA")) {
+        toast.error("Somente gerentes e diretores podem restaurar cadastros.");
       } else {
         toast.error(message || "Erro ao reativar funcionário");
       }
@@ -834,7 +861,11 @@ function FuncionariosPage() {
             <Select
               value={statusFilter}
               onValueChange={(v) => {
-                setStatusFilter(v as "all" | "ativo" | "inativo");
+                setStatusFilter(v as StatusFilter);
+                if (v === "excluido") {
+                  setObraFilter("all");
+                  setSelectedIds(new Set());
+                }
                 setPage(0);
               }}
             >
@@ -845,6 +876,7 @@ function FuncionariosPage() {
                 <SelectItem value="all">Todos</SelectItem>
                 <SelectItem value="ativo">Ativo</SelectItem>
                 <SelectItem value="inativo">Inativo</SelectItem>
+                {isManagerOrAbove && <SelectItem value="excluido">Excluídos</SelectItem>}
               </SelectContent>
             </Select>
           </div>
@@ -852,6 +884,7 @@ function FuncionariosPage() {
             <label className="text-xs text-muted-foreground">Centro de custo atual</label>
             <Select
               value={obraFilter}
+              disabled={statusFilter === "excluido"}
               onValueChange={(v) => {
                 setObraFilter(v);
                 setPage(0);
@@ -908,6 +941,7 @@ function FuncionariosPage() {
                   <TableHead className="w-10">
                     <Checkbox
                       aria-label="Selecionar funcionários desta página"
+                      disabled={statusFilter === "excluido"}
                       checked={
                         pageItems.length > 0 && pageItems.every((item) => selectedIds.has(item.id))
                       }
@@ -960,6 +994,7 @@ function FuncionariosPage() {
                         <TableCell>
                           <Checkbox
                             aria-label={`Selecionar ${f.nome}`}
+                            disabled={Boolean(f.deleted_at)}
                             checked={selectedIds.has(f.id)}
                             onCheckedChange={(checked) =>
                               setSelectedIds((current) => {
@@ -975,7 +1010,8 @@ function FuncionariosPage() {
                         <TableCell>{f.categoria_mo}</TableCell>
                         <TableCell>{tipo && <Badge variant="outline">{tipo}</Badge>}</TableCell>
                         <TableCell className="text-sm">
-                          {SUPERVISOR_CC_VIGENCIAS_ATIVAS &&
+                          {!f.deleted_at &&
+                          SUPERVISOR_CC_VIGENCIAS_ATIVAS &&
                           categoriaEhSupervisor(f.categoria_mo) ? (
                             <SupervisorCentroCustoDialog
                               funcionario={f}
@@ -1012,10 +1048,18 @@ function FuncionariosPage() {
                         )}
                         <TableCell>
                           <div className="flex flex-col items-start gap-0.5">
-                            <Badge variant={f.ativo ? "default" : "secondary"}>
-                              {f.ativo ? "Ativo" : "Desligado"}
+                            <Badge variant={!f.deleted_at && f.ativo ? "default" : "secondary"}>
+                              {f.deleted_at ? "Excluído" : f.ativo ? "Ativo" : "Desligado"}
                             </Badge>
-                            {!f.ativo && f.data_desligamento && (
+                            {f.deleted_at && (
+                              <span className="text-[10px] text-muted-foreground">
+                                em{" "}
+                                {new Date(f.deleted_at).toLocaleDateString("pt-BR", {
+                                  timeZone: "America/Sao_Paulo",
+                                })}
+                              </span>
+                            )}
+                            {!f.deleted_at && !f.ativo && f.data_desligamento && (
                               <span className="text-[10px] text-muted-foreground">
                                 desde{" "}
                                 {new Date(f.data_desligamento + "T00:00:00").toLocaleDateString(
@@ -1027,14 +1071,16 @@ function FuncionariosPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => openEdit(f)}
-                              aria-label="Editar"
-                            >
-                              <Pencil className="h-4 w-4" />
-                            </Button>
+                            {!f.deleted_at && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                onClick={() => openEdit(f)}
+                                aria-label="Editar"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </Button>
+                            )}
                             <Button
                               variant="ghost"
                               size="icon"
@@ -1043,7 +1089,7 @@ function FuncionariosPage() {
                             >
                               <History className="h-4 w-4" />
                             </Button>
-                            {canDeactivateEmployee(role, f.ativo) && (
+                            {!f.deleted_at && canDeactivateEmployee(role, f.ativo) && (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1056,7 +1102,7 @@ function FuncionariosPage() {
                                 <UserMinus className="h-4 w-4" />
                               </Button>
                             )}
-                            {canEditEmployeeTerminationDate(role, f.ativo) && (
+                            {!f.deleted_at && canEditEmployeeTerminationDate(role, f.ativo) && (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1069,7 +1115,7 @@ function FuncionariosPage() {
                                 <CalendarClock className="h-4 w-4" />
                               </Button>
                             )}
-                            {canReactivateEmployee(role, f) && (
+                            {(f.deleted_at ? isManagerOrAbove : canReactivateEmployee(role, f)) && (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1077,13 +1123,15 @@ function FuncionariosPage() {
                                   setReactivating(f);
                                   setReactivationReason("");
                                 }}
-                                aria-label="Reativar funcionário"
-                                title="Reativar funcionário"
+                                aria-label={
+                                  f.deleted_at ? "Restaurar cadastro" : "Reativar funcionário"
+                                }
+                                title={f.deleted_at ? "Restaurar cadastro" : "Reativar funcionário"}
                               >
                                 <RotateCcw className="h-4 w-4" />
                               </Button>
                             )}
-                            {isManagerOrAbove && (
+                            {isManagerOrAbove && !f.deleted_at && (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1214,33 +1262,42 @@ function FuncionariosPage() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Reativar funcionário</DialogTitle>
+            <DialogTitle>{restoring ? "Restaurar cadastro" : "Reativar funcionário"}</DialogTitle>
             <DialogDescription>
-              O funcionário voltará a ficar disponível para novas alocações. O histórico anterior
-              será preservado.
+              {restoring
+                ? "O cadastro voltará à lista com a situação anterior à exclusão. Os vínculos e o histórico serão preservados."
+                : "O funcionário voltará a ficar disponível para novas alocações. O histórico anterior será preservado."}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="rounded-md border bg-muted/30 p-3 text-sm">
               <div className="font-medium">{reactivating?.nome}</div>
               <div className="text-muted-foreground">
-                Desligado em{" "}
-                {reactivating?.data_desligamento
-                  ? new Date(`${reactivating.data_desligamento}T00:00:00`).toLocaleDateString(
-                      "pt-BR",
-                    )
-                  : "—"}
+                {restoring ? "Excluído em" : "Desligado em"}{" "}
+                {reactivating?.deleted_at
+                  ? new Date(reactivating.deleted_at).toLocaleDateString("pt-BR", {
+                      timeZone: "America/Sao_Paulo",
+                    })
+                  : reactivating?.data_desligamento
+                    ? new Date(`${reactivating.data_desligamento}T00:00:00`).toLocaleDateString(
+                        "pt-BR",
+                      )
+                    : "—"}
               </div>
             </div>
             <div className="space-y-2">
               <label htmlFor="reactivation-reason" className="text-sm font-medium">
-                Motivo da reativação
+                {restoring ? "Motivo da restauração" : "Motivo da reativação"}
               </label>
               <Textarea
                 id="reactivation-reason"
                 value={reactivationReason}
                 onChange={(event) => setReactivationReason(event.target.value)}
-                placeholder="Ex.: Desligamento lançado por engano"
+                placeholder={
+                  restoring
+                    ? "Ex.: Cadastro excluído por engano"
+                    : "Ex.: Desligamento lançado por engano"
+                }
                 maxLength={1000}
                 disabled={reactivateMutation.isPending}
                 required
@@ -1269,7 +1326,11 @@ function FuncionariosPage() {
                 })
               }
             >
-              {reactivateMutation.isPending ? "Reativando..." : "Reativar funcionário"}
+              {reactivateMutation.isPending
+                ? "Salvando..."
+                : restoring
+                  ? "Restaurar cadastro"
+                  : "Reativar funcionário"}
             </Button>
           </DialogFooter>
         </DialogContent>
